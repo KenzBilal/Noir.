@@ -1,0 +1,845 @@
+NOIR
+Global Music Discovery & Streaming Platform
+TECHNICAL SPECIFICATION DOCUMENT
+Version 1.0  |  March 2026  |  CONFIDENTIAL
+Document Type
+Technical Specification
+Product Name
+Noir
+Platform
+Android & iOS (Cross-Platform)
+Status
+Draft — For Review
+1. Executive Summary
+Noir is a cross-platform mobile application for Android and iOS that enables users to discover and stream music from any language worldwide. Rather than hosting audio files directly — which carries significant copyright risk and infrastructure cost — Noir employs a hybrid architecture that combines a local metadata database with on-demand retrieval from external APIs and YouTube-embedded playback.
+The system is designed to scale from an initial seed catalog of thousands of songs to millions of tracks over time through automated daily crawling. All audio playback is delivered via YouTube embeds, ensuring full copyright compliance. The platform is architected for extensibility, supporting regional trending data, multi-language search, and Elasticsearch-powered instant discovery.
+2. Product Overview
+2.1  Vision
+A single destination for music discovery across all languages and cultures, accessible to anyone with a smartphone, powered by intelligent data aggregation and legal streaming.
+2.2  Core Value Propositions
+Global language coverage: English, Hindi, Punjabi, Spanish, Arabic, Japanese, Korean, Tamil, Turkish, and more
+Zero illegal hosting: all audio delivered through YouTube embeds
+Near-instant search via a pre-populated database and Redis caching layer
+Self-growing catalog: automated background crawlers expand the library daily
+Multi-genre discovery: songs may belong to multiple genres for precise filtering
+2.3  Target Platforms
+Platform
+Framework
+Min OS Version
+Notes
+Android
+Flutter or React Native
+Android 8.0 (API 26)
+Primary target
+iOS
+Flutter or React Native
+iOS 14.0+
+Primary target
+Web (future)
+React / Next.js
+Modern browsers
+Phase 2 consideration
+3. System Architecture
+3.1  High-Level Architecture
+The system is composed of five major layers that communicate through well-defined interfaces:
+Mobile Frontend — Flutter or React Native app for Android and iOS
+Backend API Server — REST API handling search, playback metadata, and user requests
+Data Layer — Relational database (PostgreSQL) and Redis cache
+Search Layer — Elasticsearch index for full-text search and autocomplete
+Worker Layer — Scheduled background crawlers for catalog expansion
+3.2  Component Interaction
+The mobile client communicates exclusively with the Backend API. The backend handles all communication with external services (YouTube Data API, Spotify Web API, MusicBrainz) and the internal database. No API keys are exposed to the client at any time.
+3.3  Technology Stack
+Layer
+Technology
+Purpose
+Mobile
+Flutter (Dart) or React Native
+Cross-platform iOS & Android UI
+Backend API
+Node.js + Express or FastAPI (Python)
+REST API, orchestration
+Database
+PostgreSQL 15+
+Persistent music metadata store
+Cache
+Redis 7+
+Search result and session caching
+Search Index
+Elasticsearch 8+
+Full-text search, autocomplete, typo tolerance
+Task Queue
+BullMQ (Redis-backed) or Celery
+Scheduled crawler jobs
+Playback
+YouTube IFrame API (embedded)
+Legal audio/video streaming
+Hosting
+AWS / GCP / Azure (TBD)
+Cloud infrastructure
+4. Database Design
+4.1  Overview
+The relational schema is designed for horizontal scalability and normalized data integrity. Entities are split across multiple tables with foreign key relationships. The schema is intended for PostgreSQL 15 or later.
+4.2  Entity-Relationship Summary
+Table
+Description
+Key Relationships
+artists
+Unique artist profiles
+Referenced by albums, songs
+albums
+Album metadata
+Belongs to artist; referenced by songs
+languages
+Supported language list
+Referenced by songs
+songs
+Core track metadata + YouTube ID
+Belongs to artist, album, language
+genres
+Genre taxonomy
+Many-to-many with songs via song_genres
+song_genres
+Join table for song-genre mappings
+References songs and genres
+users
+Registered user accounts
+Referenced by playlists, playback history
+playlists
+User-curated song lists
+Belongs to user; references songs
+search_logs
+Anonymized search analytics
+Used by crawler prioritization
+4.3  Table Definitions
+4.3.1  artists
+Column
+Type
+Constraints
+Description
+id
+UUID
+PK, NOT NULL
+Unique artist identifier
+name
+VARCHAR(255)
+NOT NULL
+Artist display name
+country
+VARCHAR(100)
+NULLABLE
+Country of origin
+profile_image_url
+TEXT
+NULLABLE
+URL to artist image
+created_at
+TIMESTAMPTZ
+NOT NULL, DEFAULT now()
+Record creation timestamp
+updated_at
+TIMESTAMPTZ
+NOT NULL, DEFAULT now()
+Last update timestamp
+4.3.2  albums
+Column
+Type
+Constraints
+Description
+id
+UUID
+PK, NOT NULL
+Unique album identifier
+artist_id
+UUID
+FK → artists.id
+Owning artist
+title
+VARCHAR(255)
+NOT NULL
+Album title
+release_year
+SMALLINT
+NULLABLE
+Year of release
+cover_image_url
+TEXT
+NULLABLE
+Album artwork URL
+created_at
+TIMESTAMPTZ
+NOT NULL, DEFAULT now()
+Record creation timestamp
+4.3.3  languages
+Column
+Type
+Constraints
+Description
+id
+SMALLSERIAL
+PK, NOT NULL
+Unique language identifier
+code
+CHAR(10)
+UNIQUE, NOT NULL
+ISO 639-1/2 language code
+name
+VARCHAR(100)
+NOT NULL
+Human-readable name (e.g., Hindi)
+4.3.4  songs
+Column
+Type
+Constraints
+Description
+id
+UUID
+PK, NOT NULL
+Unique song identifier
+title
+VARCHAR(255)
+NOT NULL
+Track title
+artist_id
+UUID
+FK → artists.id
+Primary artist
+album_id
+UUID
+FK → albums.id, NULLABLE
+Associated album
+language_id
+SMALLINT
+FK → languages.id
+Track language
+youtube_video_id
+VARCHAR(20)
+UNIQUE, NOT NULL
+YouTube video identifier
+duration_seconds
+INTEGER
+NULLABLE
+Track duration in seconds
+thumbnail_url
+TEXT
+NULLABLE
+YouTube thumbnail URL
+play_count
+BIGINT
+DEFAULT 0
+Total playback count
+source
+VARCHAR(50)
+NOT NULL
+Data origin: crawler, api, manual
+created_at
+TIMESTAMPTZ
+NOT NULL, DEFAULT now()
+Record creation timestamp
+updated_at
+TIMESTAMPTZ
+NOT NULL, DEFAULT now()
+Last update timestamp
+4.3.5  genres & song_genres
+Column
+Type
+Constraints
+Description
+genres.id
+SMALLSERIAL
+PK
+Genre identifier
+genres.name
+VARCHAR(100)
+UNIQUE, NOT NULL
+Genre name (e.g., Pop, Classical)
+song_genres.song_id
+UUID
+FK → songs.id, PK composite
+Song reference
+song_genres.genre_id
+SMALLINT
+FK → genres.id, PK composite
+Genre reference
+4.4  Indexes
+songs(title) — B-tree index for direct title lookups
+songs(artist_id) — Index for artist discography queries
+songs(language_id) — Index for language-filtered browsing
+songs(youtube_video_id) — Unique index to prevent duplicate entries
+songs(play_count DESC) — Partial index for trending queries
+artists(name) — B-tree for artist name search fallback
+5. Search & Playback Flow
+5.1  Multi-Layer Search Architecture
+Every search request passes through a sequential waterfall of data sources, from fastest to slowest:
+Client submits a search query to the Backend API via HTTPS.
+Backend checks the Redis cache for an identical recent query. If a cache hit occurs, results are returned immediately (target latency: <50 ms).
+On a cache miss, the backend queries the PostgreSQL database, enhanced by the Elasticsearch index for fuzzy matching and autocomplete. If matching songs are found, results are returned, and the response is cached in Redis with a configurable TTL (default: 15 minutes).
+If no results exist in the database, the backend calls the YouTube Data API with the search query. The API response is parsed to extract title, artist, video ID, thumbnail, and duration.
+The newly discovered song metadata is persisted to the PostgreSQL database and indexed in Elasticsearch so future searches are served locally.
+The result is returned to the client and cached in Redis.
+5.2  Playback
+Songs are played via the YouTube IFrame Player API embedded within the mobile app (WebView). No audio files are downloaded or stored on Noir infrastructure. This approach ensures:
+Full compliance with YouTube Terms of Service and copyright law
+Zero audio storage costs
+Automatic content delivery network (CDN) benefit from YouTube&apos;s global infrastructure
+Known limitation: some YouTube videos are region-locked or have embedding disabled by the content owner. The app must implement a fallback that detects playback errors and surfaces an appropriate message, optionally directing the user to open the video natively in the YouTube app.
+5.3  Search Quality & Matching
+YouTube video IDs matched to songs can be inconsistent (covers, live versions, fan uploads may surface instead of official recordings). The following strategies improve match quality:
+Append &apos;official audio&apos; or &apos;official video&apos; keywords to YouTube API queries
+Prefer results from verified YouTube Music channels when detectable via channel metadata
+Store a confidence score with each YouTube-sourced song entry for future re-evaluation
+Allow users to flag incorrect matches, feeding a manual curation queue
+6. Caching Strategy
+6.1  Redis Cache Design
+Cache Key Pattern
+TTL
+Content
+search:{query_hash}
+15 minutes
+Full search result payload (JSON)
+song:{youtube_video_id}
+1 hour
+Individual song metadata
+trending:{language}:{date}
+24 hours
+Trending songs by language
+artist:{artist_id}
+1 hour
+Artist profile and top tracks
+autocomplete:{prefix}
+5 minutes
+Autocomplete suggestions
+6.2  Cache Invalidation
+TTL-based expiry is the primary mechanism; no active invalidation is required for read-heavy workloads.
+On manual metadata correction (e.g., user-reported bad match), the affected cache keys are explicitly deleted.
+Trending data is regenerated and cached once per day by the crawler worker.
+7. Background Crawler System
+7.1  Purpose
+The crawler system expands the internal catalog continuously without user-initiated searches. This ensures that common songs in any language are pre-populated and served instantly from the database on first request.
+7.2  Crawler Types
+Crawler
+Schedule
+Data Source
+Description
+Quota Maximizer
+Daily at 23:00 PT
+YouTube Data API
+Consumes remaining API quota before midnight reset; collects trending music videos
+Trending Crawler
+Daily at 00:30 PT
+YouTube Data API
+Fetches region- and language-specific trending music playlists
+MusicBrainz Seed
+Weekly
+MusicBrainz API
+Imports structured metadata (title, artist, ISRC, language) for popular tracks
+Spotify Charts Sync
+Weekly
+Spotify Web API
+Pulls global and regional top-50 charts; cross-references with YouTube for video IDs
+7.3  Quota Management
+The YouTube Data API provides 10,000 quota units per day per project, resetting at midnight Pacific Time. A search.list request costs 100 units; videos.list costs 1 unit per video.
+The backend tracks consumed quota in Redis with a daily counter.
+The Quota Maximizer crawler starts at 23:00 PT and runs until the daily quota is within 500 units of the limit.
+Standard user-initiated searches take priority; the crawler is throttled if the reserved threshold is approached.
+Multiple YouTube API projects (each with its own quota) may be registered and round-robined to scale throughput.
+7.4  Deduplication
+Before inserting any crawled song, the system checks the songs table for an existing record with the same youtube_video_id. Duplicate video IDs are skipped. MusicBrainz records are cross-referenced by ISRC code where available to prevent logical duplicates with different video IDs.
+8. Elasticsearch Integration
+8.1  Index Design
+A single songs index is maintained in Elasticsearch, mirroring the key fields from PostgreSQL. It is updated asynchronously via an event queue whenever new songs are inserted or existing records are updated.
+Field
+Type
+Analyzer
+Purpose
+title
+text
+standard + edge_ngram
+Full-text search and autocomplete
+artist_name
+text
+standard
+Artist name search
+language_code
+keyword
+—
+Exact-match filtering
+genre_names
+keyword[]
+—
+Multi-value genre filtering
+play_count
+integer
+—
+Relevance boosting for popular tracks
+youtube_video_id
+keyword
+—
+Deduplication checks
+8.2  Features Enabled
+Autocomplete suggestions as the user types (edge n-gram tokenizer)
+Typo correction and fuzzy matching (fuzziness: AUTO)
+Language-filtered search (keyword filter on language_code)
+Genre-filtered browsing (terms filter on genre_names)
+Relevance-ranked results weighted by play_count
+9. Backend API Specification
+9.1  Base URL
+All API endpoints are served over HTTPS. The base URL format is: https://api.noir.app/v1
+9.2  Core Endpoints
+Method
+Endpoint
+Description
+GET
+/search?q={query}&lang={code}&genre={id}&limit={n}
+Search songs; returns paginated results
+GET
+/songs/{id}
+Retrieve full metadata for a single song
+GET
+/songs/{id}/playback
+Return YouTube video ID and embed token for playback
+GET
+/trending?lang={code}&limit={n}
+Fetch trending songs, optionally filtered by language
+GET
+/autocomplete?q={prefix}
+Return up to 10 autocomplete suggestions
+GET
+/artists/{id}
+Artist profile and top tracks
+GET
+/languages
+List all supported languages
+GET
+/genres
+List all supported genres
+POST
+/report
+Submit a bad-match report for a song (authenticated)
+9.3  Authentication
+Public read endpoints (search, trending, autocomplete) do not require authentication for MVP. Write and reporting endpoints require a JWT Bearer token issued at user registration. Rate limiting is applied per IP for unauthenticated requests and per user ID for authenticated ones.
+9.4  Rate Limits
+Endpoint Group
+Limit
+Window
+Search (unauthenticated)
+60 requests
+Per minute per IP
+Search (authenticated)
+200 requests
+Per minute per user
+Autocomplete
+120 requests
+Per minute per IP
+Playback metadata
+100 requests
+Per minute per user
+10. Mobile Frontend
+10.1  Framework Recommendation
+Flutter (Dart) is the recommended framework due to its superior rendering consistency across iOS and Android, strong YouTube IFrame API plugin availability, and excellent performance for media-heavy applications. React Native is an acceptable alternative if the team has stronger JavaScript expertise.
+10.2  Key Screens
+Screen
+Description
+Home / Discover
+Trending songs, featured languages, curated genre rows
+Search
+Real-time autocomplete input, paginated results, filter chips (language, genre)
+Now Playing
+YouTube embed player, song metadata, like/share actions
+Artist Profile
+Artist bio, discography list, top tracks
+Library
+User playlists and recently played history (authenticated)
+Settings
+Language preference, playback quality, account management
+10.3  YouTube Playback in Mobile
+Android: use the youtube_player_flutter package (official WebView-based player)
+iOS: same package; note that YouTube embeds on iOS require the app to be in foreground for audio playback unless YouTube&apos;s background playback policy permits otherwise
+Implement an error handler for videos blocked from embedding; surface a &apos;Watch on YouTube&apos; fallback CTA
+Pre-fetch song metadata 2–3 items ahead in a queue for seamless transitions
+11. External API Integrations
+Service
+API
+Usage
+Quota / Cost
+YouTube
+YouTube Data API v3
+Video search, metadata retrieval, trending music lists
+10,000 units/day free; $0.006 per 1,000 units beyond
+Spotify
+Spotify Web API
+Chart data for catalog seeding; not used for playback
+Free tier: 25 req/sec
+MusicBrainz
+MusicBrainz API
+Structured metadata: ISRC, language, artist, album
+Free; 1 req/sec limit
+LastFM
+Last.fm API
+Genre tags, listener data for trending signals
+Free with API key
+12. Legal & Compliance Considerations
+12.1  Copyright Compliance
+Noir does not host, store, transcode, or redistribute any audio or video content.
+All playback is delivered through the YouTube IFrame API, which is authorized by YouTube&apos;s Terms of Service for in-app embedding, subject to YouTube&apos;s playback policies and content owner restrictions.
+Noir stores only metadata (title, artist, duration, YouTube video ID, thumbnail URL) — none of which constitutes a copyrighted audio work.
+12.2  App Store Policies
+Apple App Store: Review Apple&apos;s guideline 4.2 (Minimum Functionality) and 5.2 (Intellectual Property). Apps that primarily stream third-party content require a demonstrated unique utility. Noir&apos;s multi-language discovery angle and curated database constitute that differentiation.
+Google Play Store: Review the Media Apps policy. Apps using YouTube IFrame must not circumvent YouTube&apos;s standard playback experience or interfere with advertising.
+Both stores prohibit scraping YouTube audio using third-party libraries (e.g., youtube-dl). Noir must use only the official YouTube IFrame API for playback.
+12.3  Data Privacy
+User search queries may be logged for analytics and crawler prioritization; data must be anonymized or pseudonymized before storage.
+GDPR and CCPA compliance is required for users in the EU and California respectively.
+A privacy policy and terms of service must be published and linked within the app prior to store submission.
+13. Scalability & Performance
+13.1  Target Scale
+Metric
+MVP Target
+12-Month Target
+Songs in database
+50,000
+5,000,000
+Daily active users
+1,000
+100,000
+Peak concurrent users
+200
+20,000
+Search latency (P95)
+<300 ms
+<150 ms
+API uptime SLA
+99.5%
+99.9%
+13.2  Scaling Strategies
+Database: PostgreSQL read replicas for search-heavy read traffic; connection pooling via PgBouncer
+Cache: Redis Cluster for horizontal cache scaling
+Search: Elasticsearch cluster with 3+ nodes; sharding by language for large multi-language indexes
+API: Stateless backend enables horizontal scaling behind a load balancer (AWS ALB / GCP LB)
+Crawler: Worker pool scales independently of the API; queue-backed to handle bursty crawl jobs
+14. Risk Register
+Risk
+Likelihood
+Impact
+Mitigation
+YouTube embed restrictions block playback
+Medium
+High
+Detect errors; offer &apos;Watch on YouTube&apos; fallback; diversify playback sources long-term
+YouTube API quota exhaustion during peak user growth
+Medium
+Medium
+Multi-project quota rotation; aggressive pre-caching; database-first search flow
+App store rejection for content policy reasons
+Low
+High
+Legal review before submission; ensure YouTube ToS compliance throughout development
+Metadata mismatch (wrong video matched to song)
+High
+Medium
+Confidence scoring; user-reporting system; manual curation queue for flagged tracks
+Database growth outpacing storage budget
+Low
+Low
+Store only metadata (< 1 KB per song); 5M songs ≈ 5 GB — manageable on standard instances
+15. Playback UX & Metadata Quality
+15.1  Handling Playback Limitations
+When a YouTube video cannot be played in-app due to region restrictions or embedding being disabled by the content owner, the app must handle this gracefully without breaking the user experience.
+Detect playback errors via the YouTube IFrame API onError event (error codes 101 and 150 indicate embedding is disallowed by the content owner).
+Display a clear, friendly in-app message explaining why playback is unavailable (e.g., &apos;This track is not available in your region&apos;).
+Offer a prominent &apos;Open in YouTube&apos; button that deep-links directly to the video in the YouTube app, preserving context rather than dropping the user cold.
+Allow users to set a region preference in Settings; use this to proactively suppress or label region-locked tracks in search results before selection.
+Track embed-failure rates per song in the database. Songs with a failure rate exceeding 30% should be flagged for re-evaluation or alternate source lookup.
+Long-term: evaluate integration with additional legal audio sources (e.g., SoundCloud oEmbed, Deezer previews) for tracks that persistently fail YouTube embedding.
+15.2  Enhanced Metadata Matching
+Metadata mismatch is rated as the highest-likelihood risk. A multi-layer quality pipeline is required to manage this at scale.
+15.2.1  Automated Matching Improvements
+Append &apos;official audio&apos; or &apos;official video&apos; to all YouTube search queries to bias results toward authoritative uploads.
+Prefer videos from YouTube Music-verified channels and YouTube&apos;s official artist channels (detectable via channel type metadata in the API response).
+Assign a confidence score (0 to 100) to each song-video match at insertion time, factoring in: title similarity, channel type, view count, and upload recency.
+Automatically schedule re-evaluation for any song with a confidence score below 60.
+15.2.2  Additional Metadata Sources
+Source
+Data Provided
+Integration Notes
+Gracenote (Nielsen)
+Canonical title, artist, ISRC, mood, BPM, language
+Commercial license required; highest quality metadata
+Discogs
+Album, release year, label, genre, track listing
+Free API with rate limits; strong for older/niche releases
+AcoustID / AcousticBrainz
+Audio fingerprinting, key, tempo, instrument data
+Free; useful for deduplication and genre inference
+Last.fm
+Listener-generated genre tags, play counts
+Free API key; strong signal for trending and genre tagging
+15.2.3  Human Curation Workflow
+Users can submit a bad-match report via the in-app &apos;Wrong song?&apos; button on the Now Playing screen.
+Reports are queued in a dedicated curation_queue table, prioritized by report frequency (songs with 3+ reports within 7 days escalate to high priority).
+A lightweight internal admin tool allows human reviewers to view flagged songs, compare current video metadata, and assign a replacement YouTube video ID.
+Users who submitted a report receive an in-app notification when the correction is applied.
+Correction events invalidate the affected Redis cache keys and trigger a re-index in Elasticsearch.
+16. Backend & Cloud Technology Decisions
+16.1  Backend Framework: FastAPI (Python)
+After evaluation, FastAPI (Python) is selected as the backend framework. Key rationale:
+Factor
+FastAPI (Python)
+Node.js + Express
+Async performance
+Native async/await; ideal for I/O-bound API calls to YouTube, Spotify, MusicBrainz
+Also async via event loop, but less structured
+Type safety
+Pydantic models provide automatic request/response validation and OpenAPI docs generation
+Requires additional libraries (e.g., Zod, TypeScript)
+ML integration
+Native Python ecosystem enables future ML models for metadata matching (scikit-learn, PyTorch)
+Cross-language bridge required for ML workloads
+Celery integration
+First-class support for Celery task queue used by crawlers
+BullMQ is Node-native; no integration benefit over FastAPI
+Decision: FastAPI with Python 3.11+, Celery for background workers, and SQLAlchemy as the ORM for PostgreSQL interactions.
+16.2  Cloud Provider: AWS
+Amazon Web Services (AWS) is selected as the primary cloud provider, enabling use of managed services that directly map to each architectural layer:
+Component
+AWS Service
+Rationale
+Backend API
+AWS ECS (Fargate)
+Serverless containers; no EC2 management; auto-scaling built-in
+PostgreSQL
+Amazon RDS (PostgreSQL)
+Managed DB with automated backups, read replicas, Multi-AZ failover
+Redis
+Amazon ElastiCache (Redis)
+Managed Redis cluster with automatic failover
+Elasticsearch
+Amazon OpenSearch Service
+Managed Elasticsearch-compatible service; reduces operational overhead
+Crawler Workers
+AWS ECS + CloudWatch Events
+Scheduled ECS tasks triggered by CloudWatch cron rules
+Static Assets
+Amazon S3 + CloudFront
+CDN-backed delivery of thumbnails and app assets
+Secrets Management
+AWS Secrets Manager
+Secure storage for all external API keys
+Load Balancing
+AWS Application Load Balancer
+HTTPS termination, path-based routing, health checks
+Estimated monthly AWS cost: $150 to $300 at MVP scale (1,000 DAU); $1,500 to $3,500 at 12-month scale (100,000 DAU), depending on caching efficiency and crawler frequency.
+17. Security
+17.1  API Security
+All client-server communication is encrypted in transit via TLS 1.2+ (HTTPS). HTTP traffic is redirected to HTTPS at the load balancer.
+API keys for YouTube, Spotify, MusicBrainz, and LastFM are stored in AWS Secrets Manager and injected at runtime. They are never embedded in source code, mobile binaries, or version-controlled environment files.
+JWT tokens include a 15-minute access token expiry and a 7-day refresh token. Refresh tokens are stored server-side in Redis and can be revoked on logout or suspicious activity.
+Rate limiting (Section 9.4) acts as a first line of defense against denial-of-service and credential stuffing attacks.
+17.2  Input Validation & Injection Prevention
+All API inputs are validated via Pydantic models in FastAPI before any database or external API interaction. Unexpected fields are rejected by default.
+Database queries use parameterized statements via SQLAlchemy ORM. Raw SQL is prohibited throughout the codebase, eliminating SQL injection risk.
+Search queries passed to Elasticsearch are sanitized to prevent query injection attacks.
+User-submitted report content is length-limited and HTML-stripped before storage.
+17.3  OWASP Top 10 Mitigations
+OWASP Risk
+Noir Mitigation
+A01: Broken Access Control
+JWT auth on all write endpoints; server-side ownership checks before any data modification
+A02: Cryptographic Failures
+TLS 1.2+ in transit; AES-256 at rest for RDS and S3; bcrypt for password hashing
+A03: Injection
+Pydantic validation + SQLAlchemy parameterized queries + Elasticsearch query sanitization
+A04: Insecure Design
+Threat modeling conducted in Phase 1; architecture review before Phase 2 launch
+A05: Security Misconfiguration
+Terraform IaC for all AWS resources; no public S3 buckets; security group audit in CI/CD pipeline
+A07: Auth & Session Failures
+Short-lived JWT access tokens; refresh token revocation; no sensitive data in JWT payload
+A09: Security Logging
+All auth events, rate limit breaches, and API errors logged to CloudWatch with alerting (see Section 18)
+17.4  Data Encryption
+Data at rest: RDS PostgreSQL encrypted with AES-256 using AWS KMS-managed keys. ElastiCache Redis encrypted at rest. S3 buckets use SSE-S3 encryption.
+Data in transit: All internal service-to-service communication within the AWS VPC uses TLS where supported.
+PII (user email, hashed password) is stored only in the users table. Search logs are anonymized: IP addresses are hashed with a daily-rotating salt before storage.
+17.5  Security Audits & Incident Response
+A third-party penetration test is scheduled before Phase 5 public launch.
+Dependency vulnerability scanning is integrated into the CI/CD pipeline using Dependabot (GitHub) or Safety (Python).
+An incident response runbook is authored during Phase 4, defining escalation paths, breach notification procedures, and rollback protocols.
+18. Monitoring & Alerting
+18.1  Observability Stack
+Tool
+Purpose
+Deployment
+Amazon CloudWatch
+Infrastructure metrics (CPU, memory, ECS task health), log aggregation
+AWS-native; no additional setup required
+Prometheus
+Application-level metrics collection from FastAPI and crawlers
+Deployed as ECS sidecar or standalone container
+Grafana
+Dashboards for real-time visualization of all key metrics
+Hosted on ECS; connects to Prometheus and CloudWatch
+AWS X-Ray
+Distributed tracing across API to DB to Cache to Elasticsearch
+SDK integrated into FastAPI application
+PagerDuty
+On-call alerting and incident escalation for critical issues
+Integrated with CloudWatch alarms and Grafana alerts
+Slack
+Non-critical alerts and daily system health digest
+Webhook integration from Grafana and CloudWatch
+18.2  Key Metrics & Alert Thresholds
+Category
+Metric
+Alert Threshold
+API Performance
+P95 response latency
+> 500 ms for 5 min: Warning; > 1,000 ms: Critical
+API Performance
+HTTP 5xx error rate
+> 1% of requests over 5 min: Critical
+Cache
+Redis cache hit ratio
+< 70% over 15 min: Warning
+Database
+PostgreSQL connection pool utilization
+> 80%: Warning; > 95%: Critical
+Database
+RDS read replica lag
+> 10 seconds: Warning
+Search
+Elasticsearch query latency
+> 200 ms P95: Warning
+Crawlers
+Daily crawler completion
+Failure to complete within 2-hour window: Critical
+YouTube API
+Daily quota consumption
+> 80% of quota by 20:00 PT: Warning
+YouTube API
+Embed failure rate
+> 10% of playback attempts in 1 hour: Warning
+Infrastructure
+ECS task health
+Any task in STOPPED state unexpectedly: Critical
+18.3  Logging Standards
+All API requests are logged with: timestamp, HTTP method, endpoint, status code, response time, and anonymized user ID.
+Crawler jobs log: start time, end time, songs discovered, songs inserted, songs skipped (duplicate), API quota consumed, and any errors.
+Log retention: 30 days in CloudWatch; 90 days archived to S3 Glacier for compliance purposes.
+Structured JSON logging is enforced across all services to enable CloudWatch Insights queries and Grafana dashboards.
+19. User Feedback & Reporting System
+19.1  Report Submission Flow
+Any authenticated user can submit a bad-match report for a song. The flow is:
+User taps &apos;Wrong song?&apos; on the Now Playing screen or in search results.
+An in-app bottom sheet appears, displaying the current song title, artist, and YouTube video thumbnail for context.
+User selects a reason from a predefined list: &apos;Wrong song&apos;, &apos;Cover/live version&apos;, &apos;Wrong artist&apos;, &apos;Poor audio quality&apos;, &apos;Other&apos;.
+An optional free-text comment field (max 200 characters) allows additional context.
+The report is submitted to POST /report with the song_id, reason code, and optional comment.
+User receives an immediate in-app confirmation: &apos;Thanks, our team will review this.&apos;
+19.2  Curation Queue Schema
+Column
+Type
+Description
+id
+UUID
+Unique report identifier
+song_id
+UUID (FK songs.id)
+The reported song
+reporter_user_id
+UUID (FK users.id)
+User who submitted the report
+reason_code
+VARCHAR(50)
+Enum: wrong_song, cover_version, wrong_artist, audio_quality, other
+comment
+TEXT (nullable)
+Free-text context from the user, max 200 chars
+status
+VARCHAR(20)
+Enum: pending, under_review, resolved, dismissed
+priority
+SMALLINT
+Auto-calculated: report count within 7 days x recency weight
+resolved_by
+UUID (nullable)
+Admin reviewer who resolved the report
+resolution_note
+TEXT (nullable)
+Internal note from the reviewer
+created_at
+TIMESTAMPTZ
+Report submission timestamp
+resolved_at
+TIMESTAMPTZ (nullable)
+Timestamp of resolution
+19.3  Reviewer Admin Tool
+A lightweight internal web interface allows human reviewers to manage the curation queue.
+The queue view shows: song title, artist, current YouTube video thumbnail, report count, top reason codes, and a sample of user comments.
+Reviewers can: approve the current match (dismiss all reports), assign a new YouTube video ID, or mark the song as unresolvable pending manual investigation.
+All reviewer actions are logged with reviewer ID, timestamp, and action taken for audit purposes.
+19.4  User Notifications
+When a reported song is corrected, all users who reported that song within the past 30 days receive a push notification confirming the fix.
+Users can view a &apos;My Reports&apos; section in their profile showing submission history and resolution status.
+Notifications use Firebase Cloud Messaging (FCM) for Android and Apple Push Notification Service (APNs) for iOS.
+20. Development Roadmap (v1.1 — Updated)
+The roadmap incorporates the six improvement areas from the v1.0 peer review. New deliverables are marked with an asterisk (*). Phase 5 is extended by 2 weeks to accommodate security hardening.
+Phase
+Duration
+Deliverables
+Phase 1 — Foundation
+Weeks 1–4
+Database schema, FastAPI backend*, AWS infrastructure via Terraform*, seed 10,000 songs, AWS Secrets Manager integration*
+Phase 2 — Mobile MVP
+Weeks 5–10
+Flutter app (Home, Search, Now Playing); YouTube embed with error handling & fallback UX*; iOS/Android TestFlight/Play Beta
+Phase 3 — Crawler & Scale
+Weeks 11–14
+Redis cache, Elasticsearch, crawlers, quota management, confidence scoring*, CloudWatch + Prometheus + Grafana monitoring*
+Phase 4 — User Features
+Weeks 15–18
+User accounts, playlists, bad-match reporting system*, curation queue admin tool*, FCM/APNs notifications*, security runbook*
+Phase 5 — Launch
+Weeks 19–22
+Third-party penetration test*, OWASP hardening*, PagerDuty alerting*, app store submissions, load testing, public launch
+21. Glossary
+Term
+Definition
+YouTube IFrame API
+Official JavaScript API provided by YouTube for embedding video players in web and WebView contexts
+Redis TTL
+Time-To-Live: the duration after which a cached value expires and is removed from Redis
+Elasticsearch
+An open-source distributed search and analytics engine based on Apache Lucene
+MusicBrainz
+A community-maintained open music encyclopedia that collects structured music metadata
+ISRC
+International Standard Recording Code: a unique identifier for audio and music video recordings
+UUID
+Universally Unique Identifier: a 128-bit label used as a primary key in the database
+Quota Unit
+YouTube Data API internal cost metric; different API methods consume different unit amounts
+FastAPI
+A modern Python web framework for building APIs with automatic OpenAPI docs and Pydantic validation
+Pydantic
+Python data validation library used by FastAPI to define and enforce request/response schemas
+SQLAlchemy
+Python ORM used to interact with PostgreSQL using Python objects rather than raw SQL
+OWASP Top 10
+A standard awareness document listing the ten most critical web application security risks
+JWT
+JSON Web Token: a compact, URL-safe token format used for stateless API authentication
+Terraform
+Infrastructure-as-Code tool used to define and provision AWS cloud resources declaratively
+FCM
+Firebase Cloud Messaging: Google&apos;s cross-platform push notification service for Android and iOS
+APNs
+Apple Push Notification Service: Apple&apos;s push notification delivery system for iOS apps
+Gracenote
+A commercial music metadata provider offering high-quality canonical track and artist data
+Confidence Score
+A numeric value (0 to 100) assigned to each song-video match indicating reliability
+Curation Queue
+Internal database table and admin workflow for reviewing user-reported bad matches
+END OF DOCUMENT
+Noir Technical Specification v1.1  |  March 2026  |  Confidential
